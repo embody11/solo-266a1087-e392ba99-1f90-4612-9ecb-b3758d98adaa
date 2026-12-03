@@ -6,6 +6,13 @@ const state = {
   selectedSid: null,
 };
 
+// 列表刷新的单调代号：每次发起 /api/sessions 都 +1。响应回来时若代号已不是
+// 最新（说明用户又触发了更新的一轮刷新，例如同一页连点两次推进），这份迟到
+// 的旧列表直接丢弃，绝不允许覆盖页面已经渲染出的新进度。
+let listRefreshSeq = 0;
+// 位置回查同理：连点不同位置时，只渲染最后一次请求对应的详情。
+let inspectSeq = 0;
+
 async function api(path, options = {}) {
   const resp = await fetch(path, {
     headers: { "Content-Type": "application/json" },
@@ -30,9 +37,15 @@ function el(tag, attrs = {}, children = []) {
 }
 
 async function refreshSessions() {
+  const seq = ++listRefreshSeq;
   const data = await api("/api/sessions");
+  // 响应乱序到达：只有最新一次刷新可以写入 state 并渲染；旧响应一律丢弃。
+  if (seq !== listRefreshSeq) {
+    return null;
+  }
   state.sessions = data.sessions;
   renderSessions();
+  return data;
 }
 
 function renderSessions() {
@@ -67,6 +80,7 @@ function renderSessions() {
 }
 
 async function inspect(sid, position) {
+  const seq = ++inspectSeq;
   state.selectedSid = sid;
   const card = document.getElementById("inspector-card");
   const title = document.getElementById("inspector-title");
@@ -76,6 +90,10 @@ async function inspect(sid, position) {
   box.innerHTML = '<p class="hint">加载中…</p>';
 
   const data = await api(`/api/sessions/${sid}/positions/${position}`);
+  // 已有更新的位置回查发起：迟到的旧详情不得覆盖当前卡片。
+  if (seq !== inspectSeq) {
+    return;
+  }
   box.innerHTML = "";
 
   if (data.status === "pending") {

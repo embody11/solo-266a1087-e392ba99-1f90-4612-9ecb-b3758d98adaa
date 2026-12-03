@@ -96,23 +96,21 @@ def create_session():
     seed = _parse_seed(data.get("seed"))
     length = _parse_length(data.get("length"))
     session = STORE.create_session(prompt=prompt, seed=seed, length=length)
-    return jsonify(session.summary()), 201
+    # 摘要也在锁内取一致快照：创建响应本身的 generated/done/tokens 必须自洽，
+    # 且响应构造期间其它标签页的推进可能已经把新会话纳入下一轮。
+    return jsonify(STORE.snapshot_summary(session.sid)), 201
 
 
 @app.get("/api/sessions")
 def list_sessions():
-    return jsonify({"sessions": [s.summary() for s in STORE.list_sessions()]})
+    # 整份列表来自同一个已提交状态的快照；jsonify 编码在 store 锁外进行。
+    return jsonify(STORE.snapshot_list())
 
 
 @app.get("/api/sessions/<sid>")
 def session_detail(sid: str):
-    session = STORE.get(sid)
-    return jsonify(
-        {
-            **session.summary(),
-            "positions": [r.to_json() for r in session.records],
-        }
-    )
+    # 摘要计数、done 标记与 positions 记录在同一次持锁内取自同一状态。
+    return jsonify(STORE.snapshot_detail(sid))
 
 
 @app.get("/api/sessions/<sid>/positions/<int:position>")
@@ -130,8 +128,7 @@ def advance():
 
 @app.get("/api/batches")
 def batches():
-    with STORE._lock:
-        return jsonify({"batches": list(STORE.batch_log)})
+    return jsonify(STORE.snapshot_batches())
 
 
 if __name__ == "__main__":

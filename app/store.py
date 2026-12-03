@@ -158,6 +158,52 @@ class SessionStore:
         with self._lock:
             return [self._sessions[sid] for sid in self._order]
 
+    # ------------------------------------------------------------------ #
+    # 一致快照（回查读取的唯一入口）
+    # ------------------------------------------------------------------ #
+    # 所有列表/详情读取都必须经过下面的 snapshot_*：在同一把锁、同一次临界区
+    # 内把整份响应构造成“纯 Python 数据”（dict/list/int/float）。锁在快照
+    # 构造完成后立即释放，JSON 编码（jsonify/json.dumps）发生在锁外，因此
+    # 长会话详情编码期间，其它线程/标签页的推进仍可拿到锁完成一整轮。
+    #
+    # 由于 advance/create 对状态的所有修改都在同一把锁内完成（一轮合批的
+    # 全部会话记录在同一个临界区内提交），快照看到的必然是某个已提交的轮次
+    # 边界：不会把同一批会话的新旧两轮拼进同一份列表，也不会出现摘要里的
+    # generated/done 与 positions 记录数不一致。
+    def snapshot_summary(self, sid: str) -> dict:
+        """单会话摘要的一致快照（创建响应等场景使用）。"""
+        with self._lock:
+            if sid not in self._sessions:
+                raise KeyError(sid)
+            return self._sessions[sid].summary()
+
+    def snapshot_list(self) -> dict:
+        """整个会话列表的一致快照：``{"sessions": [summary, ...]}``。"""
+        with self._lock:
+            sessions = [self._sessions[sid].summary() for sid in self._order]
+        return {"sessions": sessions}
+
+    def snapshot_detail(self, sid: str) -> dict:
+        """
+        单会话详情的一致快照：摘要字段与全部位置留档取自同一已提交状态。
+
+        返回值是与 store 内部对象完全脱钩的纯数据，可在锁外安全地 JSON 编码。
+        """
+        with self._lock:
+            if sid not in self._sessions:
+                raise KeyError(sid)
+            session = self._sessions[sid]
+            payload = session.summary()
+            # 同一次持锁内展开全部位置；PositionRecord 一经追加即不可变，
+            # to_json() 把 numpy 标量转成 Python float，之后不再触碰会话状态。
+            payload["positions"] = [record.to_json() for record in session.records]
+            return payload
+
+    def snapshot_batches(self) -> dict:
+        """合批审计日志的一致快照。"""
+        with self._lock:
+            return {"batches": [dict(batch) for batch in self.batch_log]}
+
     def inspect_position(self, sid: str, position: int) -> dict:
         with self._lock:
             if sid not in self._sessions:

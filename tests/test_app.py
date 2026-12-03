@@ -14,12 +14,14 @@
 
 from __future__ import annotations
 
+import json
+import threading
 import unittest
 
 import numpy as np
 
 from app.model import MODEL, VOCAB_SIZE, TinyRNNLM
-from app.store import SessionStore, sample_token
+from app.store import MAX_LENGTH, SessionStore, sample_token
 
 
 def _gen_records(store: SessionStore, sid: str) -> list[dict]:
@@ -29,6 +31,61 @@ def _gen_records(store: SessionStore, sid: str) -> list[dict]:
 
 def _all_records(store: SessionStore, sid: str) -> list[dict]:
     return [r.to_json() for r in store.get(sid).records]
+
+
+def assert_list_snapshot_consistent(tc: unittest.TestCase, payload: dict) -> None:
+    """列表快照不变量：generated / done / rounds / tokens / prompt 必须相符。"""
+    tc.assertIn("sessions", payload)
+    for s in payload["sessions"]:
+        tc.assertEqual(
+            len(s["tokens"]), len(s["prompt"]) + s["generated"],
+            f"{s['sid']}: tokens 长度 {len(s['tokens'])} != "
+            f"prompt {len(s['prompt'])} + generated {s['generated']}",
+        )
+        tc.assertEqual(s["tokens"][: len(s["prompt"])], s["prompt"], f"{s['sid']}: 提示前缀被改动")
+        tc.assertEqual(s["rounds"], s["generated"], f"{s['sid']}: rounds != generated")
+        tc.assertLessEqual(s["generated"], s["max_length"], f"{s['sid']}: 超出续写长度")
+        tc.assertEqual(
+            s["done"], s["generated"] >= s["max_length"],
+            f"{s['sid']}: done={s['done']} 与 generated={s['generated']}/{s['max_length']} 不符",
+        )
+
+
+def assert_detail_snapshot_consistent(tc: unittest.TestCase, body: dict) -> None:
+    """详情快照不变量：摘要计数、done 标记与 positions 逐条记录必须来自同一状态。"""
+    positions = body["positions"]
+    prompt_n = len(body["prompt"])
+    prompt_recs = [p for p in positions if p["kind"] == "prompt"]
+    gen_recs = [p for p in positions if p["kind"] == "generated"]
+
+    tc.assertEqual(body["generated"], len(gen_recs), "摘要 generated 与生成位置条数不符")
+    tc.assertEqual(
+        body["done"], body["generated"] >= body["max_length"],
+        "摘要 done 与 generated/max_length 不符",
+    )
+    tc.assertEqual(len(positions), prompt_n + body["generated"], "positions 总数与计数不符")
+    tc.assertEqual(len(prompt_recs), prompt_n, "提示位置条数与 prompt 长度不符")
+    tc.assertEqual(len(body["tokens"]), len(positions), "tokens 与 positions 条数不符")
+
+    for i, p in enumerate(positions):
+        tc.assertEqual(p["position"], i, f"位置编号不连续: index {i} -> position {p['position']}")
+        tc.assertEqual(p["token"], body["tokens"][i], f"位置 {i} 的 token 与摘要 tokens 不符")
+        tc.assertEqual(len(p["probs"]), VOCAB_SIZE)
+        tc.assertAlmostEqual(float(sum(p["probs"])), 1.0, places=12, msg=f"位置 {i} 概率和不为 1")
+        if i < prompt_n:
+            tc.assertEqual(p["kind"], "prompt")
+            tc.assertEqual(p["token"], body["prompt"][i])
+            tc.assertIsNone(p["sample"])
+            tc.assertIsNone(p["chosen"])
+        else:
+            tc.assertEqual(p["kind"], "generated")
+            tc.assertEqual(p["chosen"], p["token"], f"位置 {i} chosen 与 token 不符")
+            tc.assertIsNotNone(p["sample"])
+            tc.assertTrue(0.0 <= p["sample"] < 1.0)
+            cdf = np.cumsum(np.asarray(p["probs"], dtype=np.float64))
+            expected = int(np.searchsorted(cdf, p["sample"], side="left"))
+            expected = min(expected, VOCAB_SIZE - 1)
+            tc.assertEqual(expected, p["chosen"], f"位置 {i} 的 u 不能复算命中 token")
 
 
 class ModelDeterminismTests(unittest.TestCase):
@@ -210,6 +267,14 @@ class SamplingConsistencyTests(unittest.TestCase):
 
 class ApiSmokeTests(unittest.TestCase):
     def setUp(self):
+        # 路由使用进程级单例 STORE；每个 HTTP 用例前清空，保证 batch_size 等
+        # 断言不受其它用例遗留会话影响。
+        from app import STORE
+
+        with STORE._lock:
+            STORE._sessions.clear()
+            STORE._order.clear()
+            STORE.batch_log.clear()
         from app import app
         self.client = app.test_client()
 
@@ -252,6 +317,168 @@ class ApiSmokeTests(unittest.TestCase):
         batches = self.client.get("/api/batches")
         self.assertEqual(len(batches.get_json()["batches"]), 3)
         self.assertTrue(all(b["batch_size"] == 1 for b in batches.get_json()["batches"]))
+
+    def test_detail_endpoint_is_consistent_snapshot(self):
+        sid = self.client.post(
+            "/api/sessions", json={"prompt": [3, 7, 11], "seed": 7, "length": 4}
+        ).get_json()["sid"]
+        for _ in range(2):
+            self.client.post("/api/advance", json={})
+        detail = self.client.get(f"/api/sessions/{sid}").get_json()
+        assert_detail_snapshot_consistent(self, detail)
+        listing = self.client.get("/api/sessions").get_json()
+        assert_list_snapshot_consistent(self, listing)
+        created = self.client.post(
+            "/api/sessions", json={"prompt": [1], "seed": 1, "length": 2}
+        )
+        self.assertEqual(created.status_code, 201)
+        assert_list_snapshot_consistent(self, {"sessions": [created.get_json()]})
+
+
+class SnapshotReadbackRaceTests(unittest.TestCase):
+    """推进与读取多线程交错时，每份快照都必须是同一个已提交状态。"""
+
+    def test_concurrent_snapshot_reads_never_mix_rounds(self):
+        store = SessionStore()
+        sids = [
+            store.create_session([3, 7, 11], 42 + i * 1000, 256).sid
+            for i in range(3)
+        ]
+        errors: list[str] = []
+        errors_lock = threading.Lock()
+        stop = threading.Event()
+        read_count = 0
+        count_lock = threading.Lock()
+
+        def fail(exc: Exception) -> None:
+            with errors_lock:
+                errors.append(f"{type(exc).__name__}: {exc}")
+
+        def list_loop() -> None:
+            nonlocal read_count
+            while not stop.is_set():
+                try:
+                    assert_list_snapshot_consistent(self, store.snapshot_list())
+                    with count_lock:
+                        read_count += 1
+                except Exception as exc:  # noqa: BLE001 - 收集后统一断言
+                    fail(exc)
+
+        def detail_loop(sid: str) -> None:
+            nonlocal read_count
+            while not stop.is_set():
+                try:
+                    assert_detail_snapshot_consistent(self, store.snapshot_detail(sid))
+                    with count_lock:
+                        read_count += 1
+                except Exception as exc:  # noqa: BLE001
+                    fail(exc)
+
+        threads = [threading.Thread(target=list_loop, daemon=True) for _ in range(2)]
+        threads += [threading.Thread(target=detail_loop, args=(sid,), daemon=True) for sid in sids]
+        for thread in threads:
+            thread.start()
+
+        # 主线程连续推进 120 轮（每轮 3 条会话一次合批前向），与读取并发。
+        for _ in range(120):
+            store.advance()
+
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive(), "reader thread did not stop")
+
+        self.assertGreater(read_count, 100, f"读取线程实际执行次数过少: {read_count}")
+        self.assertEqual(errors, [], "快照一致性违规:\n" + "\n".join(errors[:10]))
+
+        # 推进结束后最终状态依然自洽。
+        assert_list_snapshot_consistent(self, store.snapshot_list())
+        for sid in sids:
+            assert_detail_snapshot_consistent(self, store.snapshot_detail(sid))
+
+    def test_snapshot_payload_is_detached_plain_data(self):
+        """快照返回后修改内部状态不得影响已取出的快照（锁外编码安全）。"""
+        store = SessionStore()
+        sid = store.create_session([3, 7, 11], 42, 16).sid
+        for _ in range(5):
+            store.advance()
+        snapshot = store.snapshot_detail(sid)
+        encoded_before = json.dumps(snapshot)
+        for _ in range(5):
+            store.advance()
+        encoded_after = json.dumps(snapshot)
+        self.assertEqual(encoded_before, encoded_after, "快照被内部状态共享/篡改")
+        self.assertEqual(snapshot["generated"], 5)
+        self.assertEqual(store.get(sid).generated_count, 10)
+
+
+class DetailEncodingOverlapTests(unittest.TestCase):
+    def setUp(self):
+        from app import STORE
+
+        with STORE._lock:
+            STORE._sessions.clear()
+            STORE._order.clear()
+            STORE.batch_log.clear()
+
+    def test_encoding_long_detail_does_not_block_advance(self):
+        from app import STORE, app
+
+        client = app.test_client()
+        sid = client.post(
+            "/api/sessions", json={"prompt": [3, 7, 11], "seed": 20261203, "length": MAX_LENGTH}
+        ).get_json()["sid"]
+        for _ in range(120):
+            STORE.advance()
+        self.assertEqual(STORE.get(sid).generated_count, 120)
+
+        original_dumps = app.json.dumps
+        had_instance_dumps = "dumps" in app.json.__dict__
+        encoding_started = threading.Event()
+        release_encoding = threading.Event()
+
+        def slow_dumps(obj, **kwargs):
+            # 只拦截长详情的编码；进入时快照已构造完毕、store 锁已释放。
+            if isinstance(obj, dict) and len(obj.get("positions", [])) > 100:
+                encoding_started.set()
+                if not release_encoding.wait(timeout=10):
+                    raise RuntimeError("slow_dumps gate timed out")
+            return original_dumps(obj, **kwargs)
+
+        app.json.dumps = slow_dumps  # type: ignore[method-assign]
+        result: dict = {}
+
+        def fetch_detail() -> None:
+            try:
+                resp = client.get(f"/api/sessions/{sid}")
+                result["status"] = resp.status_code
+                result["body"] = resp.get_json()
+            except Exception as exc:  # noqa: BLE001
+                result["error"] = repr(exc)
+
+        worker = threading.Thread(target=fetch_detail, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(encoding_started.wait(timeout=10), "长详情编码没有开始")
+            # 编码线程正卡在 json.dumps 中：此时推进必须立即完成，而不是死锁/排队。
+            advance_result = STORE.advance()
+            self.assertGreaterEqual(advance_result["batch_size"], 1)
+            self.assertEqual(STORE.get(sid).generated_count, 121)
+        finally:
+            release_encoding.set()
+            worker.join(timeout=10)
+            if had_instance_dumps:
+                app.json.dumps = original_dumps  # type: ignore[method-assign]
+            else:
+                del app.json.dumps
+
+        self.assertFalse(worker.is_alive(), "详情请求线程未结束")
+        self.assertNotIn("error", result, result.get("error"))
+        self.assertEqual(result["status"], 200)
+        # 响应内容是编码开始前那一轮（120）的一致快照，且自身不变量成立。
+        body = result["body"]
+        self.assertEqual(body["generated"], 120)
+        assert_detail_snapshot_consistent(self, body)
 
 
 if __name__ == "__main__":
